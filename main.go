@@ -3,7 +3,7 @@ package main
 import (
 	"database/sql"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -14,6 +14,13 @@ import (
 var db *sql.DB
 
 func main() {
+	level := slog.LevelInfo
+	if os.Getenv("LOG_LEVEL") == "debug" {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(logger)
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -23,28 +30,61 @@ func main() {
 		var err error
 		db, err = sql.Open("pgx", dsn)
 		if err != nil {
-			log.Printf("db open: %v", err)
+			slog.Error("db open failed", "err", err)
 		} else {
 			db.SetConnMaxLifetime(5 * time.Minute)
-			// Retry in the background — CNPG may still be creating the database.
 			go retryInitSchema()
 		}
+	} else {
+		slog.Info("no DATABASE_URL set, database disabled")
 	}
 
-	http.HandleFunc("/", homeHandler)
-	http.HandleFunc("/env", envHandler)
-	http.HandleFunc("/db", dbHandler)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", homeHandler)
+	mux.HandleFunc("/env", envHandler)
+	mux.HandleFunc("/db", dbHandler)
+
+	slog.Info("server starting", "port", port)
+	if err := http.ListenAndServe(":"+port, logRequests(mux)); err != nil {
+		slog.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+// logRequests wraps each handler to emit a structured log line per request.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rw, r)
+		slog.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rw.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"remote", r.RemoteAddr,
+		)
+	})
+}
+
+type responseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (rw *responseWriter) WriteHeader(code int) {
+	rw.status = code
+	rw.ResponseWriter.WriteHeader(code)
 }
 
 func retryInitSchema() {
 	for {
 		if err := initSchema(); err != nil {
-			log.Printf("db schema init (will retry): %v", err)
+			slog.Warn("db schema init failed, retrying", "err", err)
 			time.Sleep(5 * time.Second)
 			continue
 		}
-		log.Println("db schema ready")
+		slog.Info("db schema ready")
 		return
 	}
 }
@@ -77,8 +117,8 @@ func envHandler(w http.ResponseWriter, r *http.Request) {
 
 // dbHandler handles /db.
 //
-//   GET /db          — list stored messages (newest first)
-//   GET /db?msg=foo  — store a message and confirm
+//	GET /db          — list stored messages (newest first)
+//	GET /db?msg=foo  — store a message and confirm
 func dbHandler(w http.ResponseWriter, r *http.Request) {
 	if db == nil {
 		http.Error(w, `DATABASE_URL not set — redeploy with "database": true`, http.StatusServiceUnavailable)
@@ -87,9 +127,11 @@ func dbHandler(w http.ResponseWriter, r *http.Request) {
 
 	if msg := r.URL.Query().Get("msg"); msg != "" {
 		if _, err := db.ExecContext(r.Context(), "INSERT INTO messages (body) VALUES ($1)", msg); err != nil {
+			slog.Error("db insert failed", "err", err)
 			http.Error(w, "insert: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		slog.Debug("message stored", "body", msg)
 		fmt.Fprintln(w, "stored: "+msg)
 		return
 	}
@@ -97,6 +139,7 @@ func dbHandler(w http.ResponseWriter, r *http.Request) {
 	rows, err := db.QueryContext(r.Context(),
 		"SELECT id, body, ts FROM messages ORDER BY id DESC LIMIT 20")
 	if err != nil {
+		slog.Error("db query failed", "err", err)
 		http.Error(w, "query: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
