@@ -39,10 +39,13 @@ func main() {
 		slog.Info("no DATABASE_URL set, database disabled")
 	}
 
+	initStorage()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", homeHandler)
 	mux.HandleFunc("/env", envHandler)
 	mux.HandleFunc("/db", dbHandler)
+	mux.HandleFunc("/storage", storageHandler)
 
 	slog.Info("server starting", "port", port)
 	if err := http.ListenAndServe(":"+port, logRequests(mux)); err != nil {
